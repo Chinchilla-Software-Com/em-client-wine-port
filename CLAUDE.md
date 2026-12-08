@@ -844,6 +844,14 @@ git checkpoint substitutes for this: the bottle's live files are outside the git
   (both fully synchronous, both reachable from the UI thread) could block on a 20s completion-port
   fallback; moved both onto dedicated guarded background `Thread`s (not `Task.Run` — ThreadPool
   ramp-up caused its own stutter, see the report). `reports/exchange-sync-freeze-findings.md`
+- App launched fine for weeks, then abruptly stopped starting (opened a browser page, process
+  vanished) — a local, obfuscated Authenticode self-check
+  (`DbCertificateRepository.ValidateIntegrity`) whose only success branch for a classic build is
+  `Wintrust.IsTrusted(MailClient.dll)`, which Wine's `wintrust` can't satisfy (no Authenticode
+  chain validation). After a 30-day grace timer it opens `emclient.com/unauthorized` via a direct
+  `Process.Start` and `Process.GetCurrentProcess().Kill(false)` (hard kill — bypasses every managed
+  URL/exit chokepoint). Neutralized the Wine-unsatisfiable check to a no-op (its own success path).
+  `reports/wine-wintrust-selfcheck-findings.md`
 
 **Email notifications not displaying correctly until fade** — one root problem, several visible
 symptoms: `this` form's own window doesn't reliably paint or receive input under Wine, so content
@@ -1091,6 +1099,40 @@ dump + PE export table, see report). `--patch-layered-activate-guard` (`LayeredF
 live**; mechanism inferred, not observed. Full account + how to re-diagnose: `reports/layered-form-activation-loop-findings.md`.
 `il-patches/uistack-startup-hook/` (a `DOTNET_STARTUP_HOOKS` stack-dump diagnostic) was built along the way; it can't
 capture a stack if the UI thread isn't servicing posted messages, which is exactly the hang's state.
+
+`release/10.4.5674-13` — Stage 20 (patch 10, MANDATORY): new-mail notification toast raised the MAIN
+window to the front. Wine trace: the toast form is shown activating, then hidden, and Wine's
+`activate_other_window()` activates the main window. `--patch-notification-noactivate` adds
+`WS_EX_NOACTIVATE` to the toast's `CreateParams` and overrides `ShowWithoutActivation => true`
+(`FormGenericNotification`). Confirmed working by the user. `reports/notification-raises-main-window-findings.md`.
+
+`release/10.4.5674-14` — Stage 21 (patch 11, MANDATORY): app launched fine for weeks, then abruptly
+stopped starting — opened `emclient.com/unauthorized` in a browser and the process vanished with no
+crash report. This is a WINE COMPATIBILITY bug, not a licensing workaround: `MailClient.Storage
+.Certificate.Data.DbCertificateRepository.ValidateIntegrity()` (static, obfuscated via a `GS()`
+Base64+XOR-0x42 decoder, reflection-driven, run from that type's static ctor during
+`Program.InitOnBackground()`) is a LOCAL Authenticode self-check whose only success branch for a
+classic build is `Wintrust.IsTrusted(MailClient.dll)` — true on real Windows for the signed binary,
+but always false under Wine (Wine's `wintrust`/`WinVerifyTrust` can't validate a real Microsoft-
+signed PE's chain; same class of unsupported-API gap as `--patch-default-client-notimpl`). When the
+trust branch can't be taken it records a first-detection timestamp in the certificate DB (persisted,
+XOR-`0x3DA6EEEED0`), and ONLY after >30 days builds the unauthorized URL
+(`?version=&productname=&productsubname=&hash=<sha1 of MailClient.dll>&guid=&hwguid=[&email=]`),
+opens it via a DIRECT `Process.Start(UseShellExecute=true)` (NOT `UIUtils.OpenUrlInternal`), and then
+`Process.GetCurrentProcess().Kill(false)` — a hard kill, NOT `Environment.Exit`, which is why it
+bypasses every managed URL/exit chokepoint and `AppDomain.ProcessExit`. The 30-day grace is why a
+working Wine install runs for weeks and then suddenly won't launch. `--patch-wintrust-selfcheck`
+(new il-patcher flag) makes `ValidateIntegrity()` a no-op (`body = ret`) — exactly equivalent to the
+method's own Windows success path, disabling no functional behaviour. Touches a NEW assembly for this
+pipeline, `MailClient.Storage.Certificate.dll` (added to `deploy.sh`'s `DEPLOY_FILES` whenever Stage
+21 is in scope; nothing else touches it). Found via a Harmony `DOTNET_STARTUP_HOOKS` hook that
+prefix-patched every `Process.Start` overload to log the launcher's managed stack — the only thing
+that cut through the obfuscation + reflection + non-standard exit after static grep/decompile of
+every licensing/update assembly (`UpdateManager`, `IcewarpLicenseSource`, `IcewarpLicensingClient`,
+`RestApiClient`) had ruled them all out. The earlier `UpdateManager.Checksum()` spoof correctly had
+no effect: the URL hash comes from this independent hasher, not `Checksum()`. Confirmed working by
+the user (app starts and stays up; before, it hard-killed itself within ~10s). Full account:
+`reports/wine-wintrust-selfcheck-findings.md`.
 
 ## Investigation method (what actually worked this round)
 

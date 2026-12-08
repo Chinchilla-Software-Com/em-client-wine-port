@@ -37,7 +37,7 @@ for both and tells you how to install whichever is missing.
 | `--list` | List found bottles and their installed versions, then exit (patches nothing) |
 | `-y`, `--yes` | Skip the version-mismatch confirmation; also defaults the optional patch (patch 5) to **not** included — use `--patches` to include it non-interactively instead |
 | `--force` | Skip the "already patched, nothing to do" short-circuit and re-apply anyway |
-| `--max-revision N` | Cap the *mandatory* patches at patch N (0–10) instead of the latest. Doesn't touch optional patch 5 — use `--patches` for that. Mutually exclusive with `--patches` |
+| `--max-revision N` | Cap the *mandatory* patches at patch N (0–11) instead of the latest. Doesn't touch optional patch 5 — use `--patches` for that. Mutually exclusive with `--patches` |
 | `--patches 1,3,5` | Apply exactly these patch numbers (mandatory or optional, any combination), bypassing the "mandatory patches apply together" rule — the only non-interactive way to add the optional patch. Only ever adds patches, never removes one already applied. Mutually exclusive with `--max-revision` |
 | `--install-fonts` | Install the vendored `fonts/` without the license-consent prompt |
 | `--no-fonts` | Skip font installation without the license-consent prompt |
@@ -49,8 +49,8 @@ for both and tells you how to install whichever is missing.
 
 ## eM Client 10
 
-`releases/10.4.5674/deploy.sh` groups its fixes into 10 numbered **patches** — patch 5 is
-optional, patches 1–4 and 6–10 are applied by default. A patch is a curated bundle of one or more
+`releases/10.4.5674/deploy.sh` groups its fixes into 11 numbered **patches** — patch 5 is
+optional, patches 1–4 and 6–11 are applied by default. A patch is a curated bundle of one or more
 related fixes (e.g. patch 1 bundles every "tofu box" icon/font glyph fix together); the table
 below shows which bugs each patch covers. Use `--patches N` to apply one targeted patch on its own
 (e.g. `--patches 5` to add just the Exchange sync-freeze fix to an already-patched bottle), or
@@ -73,10 +73,12 @@ below shows which bugs each patch covers. Use `--patches N` to apply one targete
 | 8 | Settings crashed when opening the General page (Windows 10/11 Store-variant install) | The "start with Windows" check uses the WinRT `StartupTask` API, which Wine doesn't implement (`CLASS_E_CLASSNOTAVAILABLE`); fixed by using the classic registry `Run` key path the app already has | [store-startup-task-crash-findings.md](reports/store-startup-task-crash-findings.md) |
 | 9 | App froze (UI thread busy-looping, not a real deadlock) after clicking a new-mail notification | The notification's `LayeredForm` re-activates the previous window on `WM_ACTIVATE`; under Wine that bounces into a 64-deep `SetFocus`/`SetActiveWindow` loop. Fixed by refusing mouse activation (`MA_NOACTIVATE`) and dropping the bounce. **Not yet confirmed live.** | [layered-form-activation-loop-findings.md](reports/layered-form-activation-loop-findings.md) |
 | 10 | New-mail notification brought the main window to the front | The notification toast form was activated (activating show), then hidden; Wine then activated the main window. Fixed by making the toast non-activatable (`WS_EX_NOACTIVATE` + `ShowWithoutActivation`). **Confirmed working by the user.** | [notification-raises-main-window-findings.md](reports/notification-raises-main-window-findings.md) |
+| 11 | App launched, then abruptly stopped launching after weeks of working — opened a browser page and the process vanished | An Authenticode integrity self-check can only pass if `Wintrust.IsTrusted` validates the signed binary, which Wine's `wintrust` can't do; after a 30-day grace timer it opens a browser page and hard-kills the process. Fixed by neutralizing the Wine-unsatisfiable check. **Confirmed working by the user.** | [wine-wintrust-selfcheck-findings.md](reports/wine-wintrust-selfcheck-findings.md) |
 | — (`--install-associations`) | Docx attachments (and other extensions) wouldn't open — "no Windows program configured" | Fresh CrossOver bottles ship no file-type association for most attachment extensions (not an eM Client bug) | [office-file-associations-findings.md](reports/office-file-associations-findings.md) |
 
 All confirmed fixed and working, tested across Windows 7/8/10/11 CrossOver bottles (except patch 9,
-which is marked as not yet confirmed live above). Patch 5 is
+which is marked as not yet confirmed live above; patch 11 was confirmed on a Bottles/Wine install).
+Patch 5 is
 opt-in because the same underlying fix was found to behave differently across machines in
 testing; file-type associations are a separate feature entirely, controlled by
 `--install-associations`, not part of the patch numbering.

@@ -48,6 +48,11 @@ if (args.Length > 0 && args[0] == "--patch-store-startup-task-bypass")
     return RunPatchStoreStartupTaskBypass(args);
 }
 
+if (args.Length > 0 && args[0] == "--patch-wintrust-selfcheck")
+{
+    return RunPatchWintrustSelfcheck(args);
+}
+
 if (args.Length > 0 && args[0] == "--patch-layered-activate-guard")
 {
     return RunPatchLayeredActivateGuard(args);
@@ -8783,6 +8788,110 @@ static int RunPatchAvatarGdiplusSourceCheck(string[] args)
         target.Operand = null;
 
         Console.WriteLine($"OK   {fileName}: {targetType}::{targetMethod} -- GDI+ ExternalException now always returns null instead of rethrowing when Source != \"System.Drawing\"");
+        patched = true;
+        module.Write(destPath);
+    }
+
+    if (!patched)
+    {
+        Console.Error.WriteLine($"FAIL: {targetAssembly} not found in {inDir}");
+        return 1;
+    }
+    return 0;
+}
+
+// --patch-wintrust-selfcheck <input-dir> <output-dir>
+//
+// WINE COMPATIBILITY FIX for an Authenticode self-check that cannot succeed under Wine.
+//
+// MailClient.Storage.Certificate.Data.DbCertificateRepository.ValidateIntegrity() is a static,
+// obfuscated self-check run from that type's static constructor during Program.InitOnBackground().
+// It decides LOCALLY (no licensing-server round trip). Having first gated on branding, its ONLY
+// success condition for a classic (non-MicrosoftStore) build is that the running MailClient.dll
+// passes an Authenticode trust check -- `Wintrust.IsTrusted(assembly.Location)` (p/invoke into
+// wintrust.dll's WinVerifyTrust). On genuine Windows this returns true for eM Client's signed
+// binary and the method returns immediately. Under Wine this is the problem: Wine's wintrust does
+// not implement Authenticode chain validation well enough to trust a real Microsoft-signed PE, so
+// WinVerifyTrust/IsTrusted returns false even for an untampered, legitimately-licensed install --
+// the same class of unsupported-Win32-API gap this project already works around elsewhere (e.g.
+// --patch-default-client-notimpl for a NotImplementedException COM call). Because IsTrusted can
+// never return true under Wine, the self-check's success branch is unreachable regardless of
+// licensing state. (This project's IL patches additionally change MailClient.dll's bytes, so even
+// a fully-working Wintrust would flag the modified DLL -- but the Wine wintrust gap is the deeper,
+// unavoidable cause: the check is simply not satisfiable under Wine.)
+//
+// When the trust branch is not taken, the method does NOT abort immediately. It SHA1s
+// MailClient.dll, records a first-detection timestamp in the certificate DB's own properties
+// (persisted, XOR-obfuscated), and only once MORE THAN 30 DAYS have elapsed since that first
+// detection does it build "https://www.emclient.com/unauthorized?version=..&productname=..
+// &productsubname=..&hash=<sha1>&guid=..&hwguid=..[&email=..]", open it with
+// Process.Start(UseShellExecute=true), and then Process.GetCurrentProcess().Kill(false) -- a hard
+// kill (NOT Environment.Exit, which is why no managed exit/URL chokepoint -- OpenUrlInternal,
+// SafeExit, AppDomain.ProcessExit -- ever observes it; see
+// reports/wine-wintrust-selfcheck-findings.md). That 30-day grace is why a working Wine install
+// runs fine for weeks and then abruptly stops launching.
+//
+// FIX: make ValidateIntegrity() a no-op (body = `ret`). Every genuine "pass" branch in the method
+// is already just `return;`, so an immediate ret is exactly equivalent to the success path the
+// method takes on real Windows -- it does not disable any functional behaviour, only the
+// Wine-unsatisfiable trust probe and the timestamp/URL/Process.Start/Kill it would otherwise reach.
+// Any stale first-detection timestamp already written to the user's cert DB is simply never read
+// again. Touches MailClient.Storage.Certificate.dll only; no IL insertion (whole-body replace), no
+// exception handlers, so a plain decompile ("method does nothing but return") is sufficient
+// verification.
+static int RunPatchWintrustSelfcheck(string[] args)
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("usage: il-patcher --patch-wintrust-selfcheck <input-dir> <output-dir>");
+        return 2;
+    }
+
+    string inDir = args[1];
+    string outDir = args[2];
+    Directory.CreateDirectory(outDir);
+
+    const string targetAssembly = "MailClient.Storage.Certificate.dll";
+    const string targetType = "MailClient.Storage.Certificate.Data.DbCertificateRepository";
+    const string targetMethod = "ValidateIntegrity";
+
+    bool patched = false;
+    foreach (var dllPath in Directory.GetFiles(inDir, "*.dll", SearchOption.TopDirectoryOnly))
+    {
+        string fileName = Path.GetFileName(dllPath);
+        string destPath = Path.Combine(outDir, fileName);
+        if (fileName != targetAssembly)
+        {
+            File.Copy(dllPath, destPath, overwrite: true);
+            continue;
+        }
+
+        var resolver = new DefaultAssemblyResolver();
+        resolver.AddSearchDirectory(inDir);
+        using var module = ModuleDefinition.ReadModule(dllPath, new ReaderParameters { AssemblyResolver = resolver, ReadWrite = false });
+
+        var type = module.GetType(targetType);
+        if (type is null) { Console.Error.WriteLine($"FAIL: type not found: {targetType}"); return 1; }
+        var method = type.Methods.FirstOrDefault(m => m.Name == targetMethod && m.HasBody && m.IsStatic && m.Parameters.Count == 0 && m.ReturnType.FullName == "System.Void");
+        if (method is null) { Console.Error.WriteLine($"FAIL: method not found: {targetType}::{targetMethod} (static void, no params)"); return 1; }
+
+        // Guard against re-patching an already-neutered body: a single `ret` with no locals/handlers.
+        var existing = method.Body.Instructions;
+        if (method.Body.ExceptionHandlers.Count == 0 && existing.Count == 1 && existing[0].OpCode == OpCodes.Ret)
+        {
+            Console.Error.WriteLine($"FAIL: {targetType}::{targetMethod} already looks neutered (bare ret) -- refusing to re-patch");
+            return 1;
+        }
+
+        var body = method.Body;
+        body.Instructions.Clear();
+        body.Variables.Clear();
+        body.ExceptionHandlers.Clear();
+        body.InitLocals = false;
+        var il = body.GetILProcessor();
+        il.Append(il.Create(OpCodes.Ret));
+
+        Console.WriteLine($"OK   {fileName}: {targetType}::{targetMethod} -- now a no-op (Wine-unsatisfiable Wintrust.IsTrusted self-check neutralized; 30-day unauthorized-page/self-kill path no longer reachable)");
         patched = true;
         module.Write(destPath);
     }

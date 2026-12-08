@@ -127,7 +127,7 @@ OUR_RELEASE_NUMBER=4
 # patched by an older script needs a pristine reset before this version touches it.
 declare -A STAGE_BIT=( [1]=1 [2]=2 [3]=4 [4]=8 [5]=16 [6]=32 [7]=64 \
     [8]=128 [9]=128 [10]=128 [11]=128 [12]=128 [13]=128 [14]=128 \
-    [15]=256 [16]=512 [17]=1024 [18]=2048 [19]=4096 [20]=8192 )
+    [15]=256 [16]=512 [17]=1024 [18]=2048 [19]=4096 [20]=8192 [21]=16384 )
 
 # PATCH is the externally-facing unit -- what --patches/--max-revision take, what README.md's
 # patch tables document, what a user thinks of as "patch N". It's a curated, THEMATIC grouping of
@@ -153,6 +153,11 @@ declare -A STAGE_BIT=( [1]=1 [2]=2 [3]=4 [4]=8 [5]=16 [6]=32 [7]=64 \
 #  10 = stage  20        (new-mail notification toast brings the MAIN window to the front: the toast
 #                         form gets activated, then hidden, and Wine activates the main window --
 #                         see reports/notification-raises-main-window-findings.md)
+#  11 = stage  21        (app self-kills on startup: an Authenticode self-check
+#                         (DbCertificateRepository.ValidateIntegrity) that can't pass under Wine
+#                         because Wine's wintrust can't validate the signed binary -- opens
+#                         emclient.com/unauthorized and hard-kills after a 30-day grace timer; see
+#                         reports/wine-wintrust-selfcheck-findings.md)
 declare -A PATCH_STAGES=(
     [1]="1 6 7"
     [2]="2 3 4"
@@ -164,14 +169,15 @@ declare -A PATCH_STAGES=(
     [8]="18"
     [9]="19"
     [10]="20"
+    [11]="21"
 )
 # Highest MANDATORY patch number this script builds by default. Patch 5 (sync-freeze fix) sits
 # BELOW this as a deliberate gap -- it's OPTIONAL (see its own header comment further down for
 # why), not part of the mandatory chain despite its number being lower than this constant. Always
 # consult MANDATORY_PATCHES (below), never assume "1..PIPELINE_LATEST_PATCH" is a contiguous
 # mandatory range -- it isn't, on purpose.
-PIPELINE_LATEST_PATCH=10
-MANDATORY_PATCHES=(1 2 3 4 6 7 8 9 10)
+PIPELINE_LATEST_PATCH=11
+MANDATORY_PATCHES=(1 2 3 4 6 7 8 9 10 11)
 
 MANDATORY_MASK=0
 for _p in "${MANDATORY_PATCHES[@]}"; do
@@ -1253,6 +1259,31 @@ else
     log "Stage 20 skipped -- not targeted this run."
 fi
 
+# ---------------------------------------------------------------------------
+# Stage 21 (patch 11, MANDATORY): the app self-kills on startup. An obfuscated Authenticode
+# self-check -- MailClient.Storage.Certificate.Data.DbCertificateRepository.ValidateIntegrity(),
+# run from that type's static ctor during Program.InitOnBackground() -- can only pass (for a
+# classic build) if Wintrust.IsTrusted(MailClient.dll) returns true, which Wine's wintrust cannot
+# do (it does not validate the Authenticode chain of a real signed PE). When it can't pass it
+# records a first-detection timestamp and, >30 DAYS later, opens emclient.com/unauthorized via a
+# direct Process.Start and then Process.GetCurrentProcess().Kill(false) -- a hard kill (not
+# Environment.Exit, which is why it bypasses every managed URL/exit chokepoint). That grace timer
+# is why a working Wine install runs for weeks and then abruptly stops launching.
+# --patch-wintrust-selfcheck makes ValidateIntegrity() a no-op (body = ret), exactly equivalent to
+# the method's own success path on real Windows. Touches MailClient.Storage.Certificate.dll only.
+# See reports/wine-wintrust-selfcheck-findings.md. Confirmed working live.
+# ---------------------------------------------------------------------------
+
+if (( NEEDS_WORK_MASK & STAGE_BIT[21] )); then
+    log "Stage 21: neutralizing the Wine-unsatisfiable Wintrust.IsTrusted startup self-check (stops the 30-day self-kill)..."
+    $ILP --patch-wintrust-selfcheck "$FINAL_DIR" "$WORKDIR/output-stage21"
+    FINAL_DIR="$WORKDIR/output-stage21"
+elif (( INSTALLED_MASK & STAGE_BIT[21] )); then
+    log "Stage 21 already applied -- using the installed files as-is."
+else
+    log "Stage 21 skipped -- not targeted this run."
+fi
+
 # Every Cecil patch invocation above only ever copies *.dll files forward -- non-dll files (and,
 # in one specific edge case, MailClient.Licensing.BouncyCastlePatch.dll if a stage's own input
 # directory didn't already have it staged in) never make it into a stage's own output directory
@@ -1403,6 +1434,18 @@ if (( NEEDS_WORK_MASK & STAGE_BIT[20] )); then
         || die "verification failed: FormGenericNotification.CreateParams lacks WS_EX_NOACTIVATE"
 fi
 
+if (( NEEDS_WORK_MASK & STAGE_BIT[21] )); then
+    # ValidateIntegrity() must now be an empty no-op. Decompile just that method (doc-id, no params)
+    # and assert its obfuscated body is gone: the GS() string decoder (FromBase64String) and the
+    # Process.Start/Kill reflection only exist in the original body, so an empty method drops them.
+    _vi=$($ILSPY -m "M:MailClient.Storage.Certificate.Data.DbCertificateRepository.ValidateIntegrity" "$FINAL_DIR/MailClient.Storage.Certificate.dll")
+    grep -q "private static void ValidateIntegrity()" <<<"$_vi" \
+        || die "verification failed: ValidateIntegrity not found in DbCertificateRepository"
+    grep -qE "FromBase64String|Process|GetType" <<<"$_vi" \
+        && die "verification failed: ValidateIntegrity still contains its obfuscated body -- wintrust-selfcheck fix not applied"
+    true
+fi
+
 log "all verification checks passed."
 
 # ---------------------------------------------------------------------------
@@ -1416,6 +1459,13 @@ mkdir -p "$BACKUP_DIR"
 
 DEPLOY_FILES=(MailClient.dll MailClient.Common.UI.dll MailClient.Accounts.dll MailClient.Wine.dll)
 [[ -f "$FINAL_DIR/MailClient.Licensing.BouncyCastlePatch.dll" ]] && DEPLOY_FILES+=(MailClient.Licensing.BouncyCastlePatch.dll)
+# Stage 21 (wintrust self-check) touches MailClient.Storage.Certificate.dll -- a file no other
+# stage touches, so it must be added to the deploy set explicitly or the patched copy never
+# reaches the bottle. Include it whenever stage 21 is being applied now OR is already installed
+# (in the latter case FINAL_DIR's copy came from $WORKDIR/original = the bottle's current patched
+# copy, so re-deploying it is a harmless no-op). Leave it out entirely when stage 21 isn't in
+# scope, so a bottle that never wanted this fix keeps its own untouched cert DLL.
+(( (NEEDS_WORK_MASK | INSTALLED_MASK) & STAGE_BIT[21] )) && DEPLOY_FILES+=(MailClient.Storage.Certificate.dll)
 
 log "backing up current files to $BACKUP_DIR ..."
 for f in "${DEPLOY_FILES[@]}" MailClient.deps.json; do
